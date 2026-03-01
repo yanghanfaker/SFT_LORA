@@ -1,65 +1,123 @@
-import fitz  # PyMuPDF
+# -*- coding: utf-8 -*-
+"""
+PDF to Training Dataset Generator
+Extracts text from PDF and generates QA pairs using Qwen model.
+"""
 import json
+import fitz  # PyMuPDF
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from tqdm import tqdm
 
-# =================配置区域=================
-PDF_PATH = "mvl105_manual.pdf"  # 你的 PDF 文件名
-OUTPUT_JSONL = "mvl105_train_data.jsonl"
-MODEL_PATH = "Qwen/Qwen2.5-1.5B-Instruct"  # 使用你本地的模型名
-CHUNK_SIZE = 800  # 每段文本的大小（字符数）
-# ==========================================
-
-# 1. 加载模型（复用你已经跑通的环境）
-tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
-model = AutoModelForCausalLM.from_pretrained(
-    MODEL_PATH,
-    dtype=torch.bfloat16,
-    device_map="auto"
+from config import (
+    MODEL_ID,
+    PDF_PATH,
+    OUTPUT_JSONL,
+    CHUNK_SIZE,
+    DEFAULT_GENERATION_CONFIG,
+)
+from utils import (
+    load_model_and_tokenizer,
+    format_qwen_prompt,
+    extract_jsonl_from_response,
+    ensure_file_exists,
+    get_device,
 )
 
 
-# 2. 提取 PDF 文本
-def get_pdf_content(path):
+def get_pdf_content(path: str) -> str:
+    """
+    Extract all text from PDF file.
+
+    Args:
+        path: Path to PDF file
+
+    Returns:
+        Concatenated text from all pages
+    """
+    ensure_file_exists(path)
+
     doc = fitz.open(path)
-    full_text = ""
-    for page in doc:
-        full_text += page.get_text()
-    return full_text
+    # Use list comprehension + join for efficient string building
+    pages_text = [page.get_text() for page in doc]
+    doc.close()
+    return "".join(pages_text)
 
 
-# 3. 让模型生成 QA 对
-def generate_qa_from_text(text_chunk):
-    prompt = f"""你现在是一名资深嵌入式工程师。请根据下面这段 MVL105 芯片手册的内容，生成 3 到 5 个高质量的问答对。
+def generate_qa_batch(text_chunks: list, model, tokenizer, device: str):
+    """
+    Generate QA pairs for multiple chunks in a batch.
+
+    Args:
+        text_chunks: List of text chunks
+        model: Language model
+        tokenizer: Tokenizer
+        device: Device to run on
+
+    Returns:
+        List of generated QA responses
+    """
+    responses = []
+
+    for chunk in tqdm(text_chunks, desc="Generating QA pairs"):
+        prompt = f"""你现在是一名资深嵌入式工程师。请根据下面这段 MVL105 芯片手册的内容，生成 3 到 5 个高质量的问答对。
 要求：
 1. 涉及具体的参数、寄存器地址、位定义或操作流程。
 2. 格式必须是严格的 JSONL 格式，每一行如下：
 {{"instruction": "问题", "output": "答案"}}
 
 手册内容：
-{text_chunk}
+{chunk}
 """
-    input_text = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
-    inputs = tokenizer(input_text, return_tensors="pt").to("cuda")
+        input_text = format_qwen_prompt(prompt)
+        inputs = tokenizer(input_text, return_tensors="pt").to(device)
 
-    outputs = model.generate(**inputs, max_new_tokens=1024, temperature=0.3)
-    response = tokenizer.decode(outputs[0], skip_special_tokens=True).split("assistant")[-1].strip()
-    return response
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens=DEFAULT_GENERATION_CONFIG["max_new_tokens"],
+            temperature=DEFAULT_GENERATION_CONFIG["temperature"],
+            do_sample=DEFAULT_GENERATION_CONFIG["do_sample"],
+        )
+
+        # Extract response after "assistant" token
+        response = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        if "assistant" in response:
+            response = response.split("assistant")[-1].strip()
+
+        responses.append(response)
+
+    return responses
 
 
-# 4. 执行主流程
-print("📖 正在读取 PDF...")
-full_content = get_pdf_content(PDF_PATH)
-chunks = [full_content[i:i + CHUNK_SIZE] for i in range(0, len(full_content), CHUNK_SIZE)]
+def main():
+    # 1. Load model
+    print("Loading model...")
+    device = get_device()
+    model, tokenizer = load_model_and_tokenizer(MODEL_ID)
 
-print(f"🤖 正在调用 Qwen 生成训练数据（预计生成 {len(chunks) * 3} 条）...")
-with open(OUTPUT_JSONL, "w", encoding="utf-8") as f:
-    for i, chunk in enumerate(chunks):
-        print(f"处理进度: {i + 1}/{len(chunks)}")
-        qa_block = generate_qa_from_text(chunk)
-        # 简单清洗，确保写入文件的是合法的行
-        for line in qa_block.split('\n'):
-            if '{"instruction":' in line:
-                f.write(line.strip() + "\n")
+    # 2. Extract PDF content
+    print(f"Reading PDF: {PDF_PATH}...")
+    full_content = get_pdf_content(PDF_PATH)
 
-print(f"✅ 大功告成！数据集已保存至: {OUTPUT_JSONL}")
+    # 3. Split into chunks
+    chunks = [full_content[i:i + CHUNK_SIZE]
+              for i in range(0, len(full_content), CHUNK_SIZE)]
+    print(f"Created {len(chunks)} chunks")
+
+    # 4. Generate QA pairs
+    print(f"Generating QA pairs for {len(chunks)} chunks...")
+    qa_responses = generate_qa_batch(chunks, model, tokenizer, device)
+
+    # 5. Write to JSONL file
+    print(f"Writing to {OUTPUT_JSONL}...")
+    with open(OUTPUT_JSONL, "w", encoding="utf-8") as f:
+        for response in qa_responses:
+            # Use proper JSON parsing instead of string matching
+            qa_pairs = extract_jsonl_from_response(response)
+            for qa in qa_pairs:
+                f.write(json.dumps(qa, ensure_ascii=False) + "\n")
+
+    print(f"Done! Dataset saved to: {OUTPUT_JSONL}")
+
+
+if __name__ == "__main__":
+    main()
